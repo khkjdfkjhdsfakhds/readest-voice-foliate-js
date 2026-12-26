@@ -74,6 +74,129 @@ const getAbbreviationTest = lang => {
 // closes a quote with “, which is Pi.
 const openersAfterSentenceEnd = /[。！？][\p{Pe}\p{Pf}]*([\p{Ps}\p{Pi}]+)$/u
 
+const HAS_CJK_RE = /\p{Script=Han}/u
+// Natural mid-sentence clause breaks in CJK prose (including any immediately
+// following closing quotes/brackets so they stay attached to the clause they close).
+const CJK_CLAUSE_BREAK_RE = /(?:[；：，、]|——|……)[\p{Pe}\p{Pf}"'”’」』》】）\s]*/gu
+
+// Advance or step back `cut` so it never splits inside a UTF-16 surrogate pair
+// or multi-codepoint grapheme cluster (rare CJK Ext-B/C/D characters, ZWJ Emoji).
+const alignSafeCut = (str, start, desiredEnd) => {
+    if (desiredEnd >= str.length) return str.length
+    if (desiredEnd <= start) return start
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+        const seg = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+        let safe = start
+        for (const { index } of seg.segment(str.slice(start))) {
+            const abs = start + index
+            if (abs > desiredEnd) break
+            if (abs > start) safe = abs
+        }
+        if (safe > start) return safe
+        // Single grapheme cluster spans past desiredEnd: take the whole cluster.
+        const iter = seg.segment(str.slice(start))[Symbol.iterator]()
+        const first = iter.next()
+        return first.done ? str.length : start + first.value.segment.length
+    }
+    const code = str.charCodeAt(desiredEnd - 1)
+    if (code >= 0xd800 && code <= 0xdbff) {
+        return desiredEnd - 1 > start ? desiredEnd - 1 : Math.min(desiredEnd + 1, str.length)
+    }
+    return desiredEnd
+}
+
+const splitLongCJKClauses = (segments, maxClauseLength) => {
+    if (!(maxClauseLength > 0)) return segments
+    const minClauseLength = Math.min(14, Math.floor(maxClauseLength / 3))
+    const tailMergeMax = maxClauseLength + 18
+    const hardMax = maxClauseLength + 20
+    const out = []
+
+    for (const seg of segments) {
+        const text = seg.segment
+        if (text.length <= maxClauseLength || !HAS_CJK_RE.test(text)) {
+            out.push(seg)
+            continue
+        }
+
+        // 1) Collect atomic clause pieces along natural CJK clause delimiters.
+        const rawPieces = []
+        let lastEnd = 0
+        CJK_CLAUSE_BREAK_RE.lastIndex = 0
+        for (let m = CJK_CLAUSE_BREAK_RE.exec(text); m; m = CJK_CLAUSE_BREAK_RE.exec(text)) {
+            const end = m.index + m[0].length
+            if (end > lastEnd) {
+                rawPieces.push(text.slice(lastEnd, end))
+                lastEnd = end
+            }
+        }
+        if (lastEnd < text.length) rawPieces.push(text.slice(lastEnd))
+
+        // 2) Sub-split any unpunctuated wall of text exceeding hardMax on safe grapheme boundaries.
+        const pieces = []
+        for (const piece of rawPieces) {
+            if (piece.length <= hardMax) {
+                pieces.push(piece)
+                continue
+            }
+            let pos = 0
+            while (pos < piece.length) {
+                const remaining = piece.length - pos
+                if (remaining <= hardMax) {
+                    pieces.push(piece.slice(pos))
+                    break
+                }
+                let cut = pos + maxClauseLength
+                // Prefer nearby whitespace if present (mixed CJK/Latin).
+                const spaceIdx = piece.lastIndexOf(' ', cut)
+                if (spaceIdx >= pos + minClauseLength) cut = spaceIdx + 1
+                cut = alignSafeCut(piece, pos, cut)
+                if (cut <= pos) cut = piece.length
+                pieces.push(piece.slice(pos, cut))
+                pos = cut
+            }
+        }
+
+        // 3) Greedily pack pieces into ~[minClauseLength, maxClauseLength] clauses.
+        const chunks = []
+        let buf = ''
+        for (const piece of pieces) {
+            if (!buf) {
+                buf = piece
+            } else if (buf.length + piece.length <= maxClauseLength) {
+                buf += piece
+            } else if (buf.length < minClauseLength && buf.length + piece.length <= tailMergeMax) {
+                buf += piece
+            } else {
+                chunks.push(buf)
+                buf = piece
+            }
+        }
+        if (buf) {
+            if (
+                chunks.length > 0 &&
+                buf.trim().length < minClauseLength &&
+                chunks[chunks.length - 1].length + buf.length <= tailMergeMax
+            ) {
+                chunks[chunks.length - 1] += buf
+            } else {
+                chunks.push(buf)
+            }
+        }
+
+        let offset = 0
+        for (const chunk of chunks) {
+            out.push({
+                index: seg.index + offset,
+                segment: chunk,
+                isWordLike: seg.isWordLike,
+            })
+            offset += chunk.length
+        }
+    }
+    return out
+}
+
 const relocateTrailingOpeners = rawSegments => {
     const segments = rawSegments.map(({ index, segment, isWordLike }) =>
         ({ index, segment, isWordLike }))
@@ -87,10 +210,11 @@ const relocateTrailingOpeners = rawSegments => {
     return segments
 }
 
-const getSegmenter = (lang, granularity = 'word') => {
+const getSegmenter = (lang, granularity = 'word', options) => {
     const segmenter = new Intl.Segmenter(lang || undefined, { granularity })
     const granularityIsWord = granularity === 'word'
     const continuesInNext = getAbbreviationTest(lang)
+    const maxClauseLength = !granularityIsWord ? options?.maxClauseLength : undefined
     return function* (strs, makeRange) {
         const str = strs.join('').replace(/\r\n/g, '  ').replace(/\r/g, ' ').replace(/\n/g, ' ')
         let name = 0
@@ -116,7 +240,11 @@ const getSegmenter = (lang, granularity = 'word') => {
             }
         }
 
-        for (const { index, segment, isWordLike } of mergedSegments) {
+        const finalSegments = maxClauseLength
+            ? splitLongCJKClauses(mergedSegments, maxClauseLength)
+            : mergedSegments
+
+        for (const { index, segment, isWordLike } of finalSegments) {
             if (granularityIsWord && !isWordLike) continue
             while (sum <= index) sum += strs[++strIndex].length
             const startIndex = strIndex
@@ -196,11 +324,11 @@ const fragmentToSSML = (fragment, nodeFilter, inherited) => {
 // every one of its live ranges on each mutation, and a section can hold a
 // range for each of its thousands of sentences (a read-aloud timeline does)
 let markDocument
-const getFragmentWithMarks = (range, textWalker, nodeFilter, granularity) => {
+const getFragmentWithMarks = (range, textWalker, nodeFilter, granularity, options) => {
     const lang = getLang(range.commonAncestorContainer)
     const alphabet = getAlphabet(range.commonAncestorContainer)
 
-    const segmenter = getSegmenter(lang, granularity)
+    const segmenter = getSegmenter(lang, granularity, options)
     markDocument ??= document.implementation.createHTMLDocument('')
     const fragment = markDocument.importNode(range.cloneContents(), true)
 
@@ -407,12 +535,12 @@ function* getBlocks(doc, nodeFilter) {
 // TTS instance state. blockIndex/markName match what a TTS instance produces
 // for the same granularity, so callers (e.g. a playback timeline) can
 // correlate the enumeration with live marks and use each range with from().
-export function* getSentences(doc, textWalker, nodeFilter, granularity = 'sentence') {
+export function* getSentences(doc, textWalker, nodeFilter, granularity = 'sentence', options) {
     nodeFilter = skipLineHyphens(nodeFilter)
     let blockIndex = 0
     for (const range of getBlocks(doc, nodeFilter)) {
         const lang = getLang(range.commonAncestorContainer)
-        const segmenter = getSegmenter(lang, granularity)
+        const segmenter = getSegmenter(lang, granularity, options)
         for (const [name, segRange] of textWalker(range, segmenter, nodeFilter))
             yield { blockIndex, markName: name, range: segRange }
         blockIndex++
@@ -484,12 +612,12 @@ export class TTS {
     #ranges
     #lastMark
     #serializer = new XMLSerializer()
-    constructor(doc, textWalker, nodeFilter, highlight, granularity) {
+    constructor(doc, textWalker, nodeFilter, highlight, granularity, options) {
         nodeFilter = skipLineHyphens(nodeFilter)
         this.doc = doc
         this.highlight = highlight
         this.#list = new ListIterator(getBlocks(doc, nodeFilter), range => {
-            const { entries, ssml } = getFragmentWithMarks(range, textWalker, nodeFilter, granularity)
+            const { entries, ssml } = getFragmentWithMarks(range, textWalker, nodeFilter, granularity, options)
             this.#ranges = new Map(entries)
             return [ssml, range]
         })
